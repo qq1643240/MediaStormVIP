@@ -292,16 +292,6 @@ static BOOL msvipIsFailAlertText(NSString *t, NSString *m) {
 }
 %end
 
-%hook UIAlertView
-- (void)show {
-    if (msvipIsFailAlertText([self title], [self message])) {
-        vlog(@"D 段：拦截 UIAlertView 验证失败弹窗");
-        return;
-    }
-    %orig;
-}
-%end
-
 // ---------------------------------------------------------------- 入口
 
 %ctor {
