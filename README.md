@@ -78,6 +78,19 @@ dpkg -r com.ysjf.mstormvip
 Tweak 的所有修改都在进程内存 / UserDefaults 中，卸载 deb + 重启 App 即彻底还原；
 二进制 inline patch 仅存在于进程内存，不落盘。
 
+## 修复记录
+
+### v2 (2.0.9-2) — 修复「会员验证失败」弹窗
+- **根因**：v1 把 UserDefaults 里所有 `iap*` 布尔（含 `iap.pendingVerificationFailureAlert`）强行置 YES，
+  等于告诉 App「存在未读的验证失败告警」，启动即弹「会员验证失败」。
+- **修复**：
+  - 失败/告警键（含 `fail`）一律强制 **NO**，并把写入的 `YES` 压回 `NO`；会员权益键仍置 YES。
+  - 启动种子从 `pendingVerificationFailureAlert=YES` 改为 `=NO`。
+  - UserDefaults 改为类簇兼容（动态 swizzle `NSUserDefaults` 及全部子类）。
+  - 实例强制收敛到 **仅 `PurchasedManager`**（偏移 0x10 才对应 `_isVip`，避免误写 IAPManager）。
+  - UI 兜底：拦截含「验证失败 / 恢复购买 / 请检查 App Store」的弹窗（presentViewController + viewDidAppear + UIAlertView）。
+- **诊断**：Console / `idevicesyslog` 过滤 `[MSVIP]`，A/B/C/D 各段与命中情况一目了然。
+
 ## 已知边界（诚实声明）
 
 1. **真机验证 NOT RUN**：逻辑与静态依据已核对，但本环境无 iOS 设备实测。首跑看 `[MSVIP]` 日志定位 A/B/C 段。
