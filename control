@@ -1,6 +1,6 @@
 Package: com.ysjf.mstormvip
 Name: MediaStorm VIP Unlock
-Version: 2.0.9-4
+Version: 2.0.9-5
 Architecture: iphoneos-arm64
 Description: 飓风相机 2.0.9 全权益解锁（本地测试用）。UserDefaults 真值 + 购买页/专业模式分支 inline patch + PurchasedManager.isVip 实例强制。
 Maintainer: YG
