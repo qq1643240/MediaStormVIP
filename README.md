@@ -80,6 +80,12 @@ Tweak 的所有修改都在进程内存 / UserDefaults 中，卸载 deb + 重启
 
 ## 修复记录
 
+### v3 (2.0.9-3) — 真正解锁权益
+- **v2 为什么没解锁**：capstone 反汇编确认 isVip 是「实例对象 `[obj+0x10]` 内联读取 bool」，**无统一 getter**；且 `PurchasedManager` 是**纯 Swift 类**，Swift `init` 不暴露为 ObjC 方法 → v2 的 `-init` hook 全部打空，isVip 始终 false。
+- **v3 方案**：**堆扫描**（Frida `ObjC.choose` 等价）——遍历进程可写内存，凡 `object_getClass(v)==PurchasedManager` 的实例直接把 `+0x10`(_isVip) 写成 1；启动后 0/0.4/0.9/1.5/2.5/4/6/9/13/18s 多次扫描 + 回前台补扫，覆盖懒加载/重建实例。
+- 日志会打印 `C: 堆扫描 命中 PurchasedManager 实例=N 本次强制=M`，可据此确认命中与偏移。
+- A(UserDefaults) / B(分支 inline patch) / D(弹窗拦截) 保留。
+
 ### v2 (2.0.9-2) — 修复「会员验证失败」弹窗
 - **根因**：v1 把 UserDefaults 里所有 `iap*` 布尔（含 `iap.pendingVerificationFailureAlert`）强行置 YES，
   等于告诉 App「存在未读的验证失败告警」，启动即弹「会员验证失败」。
