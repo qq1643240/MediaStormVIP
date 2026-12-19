@@ -1,14 +1,13 @@
 // MediaStormVIP — 飓风相机 (com.ysjf.lutcamera) 2.0.9 全权益解锁
-// v3：用「堆扫描」定位纯 Swift 类 PurchasedManager 的实例并写 _isVip(偏移 0x10)=1
-//     （Swift init 不暴露为 ObjC 方法，故 v2 的 -init hook 无效；isVip 为内联 [obj+0x10] 读取，无统一 getter）
+// v4：修复 v3 闪退。原因：v3 用 vm_address_t(32位截断)+object_getClass(垃圾 isa 解引用) 遍历堆导致崩溃。
+//     v4 改为 64 位 mach_vm_region + 纯 isa 掩码比对（不再 object_getClass）+ 跳过主镜像 + 只写 0/1 字节守卫。
 //
 // 四条战线：
 //   A. UserDefaults（类簇兼容）：会员键 -> YES；失败/告警键(含 fail) -> NO
 //   B. 分支 inline patch：三处 cmp wN,#1 -> mov wN,#1（写前核对原始字节；已补则跳过）
-//   C. 堆扫描：遍历可写内存，object_getClass(v)==PurchasedManager 的实例写 +0x10=1（多次定时 + 回前台）
+//   C. 安全堆扫描：仅在 PurchasedManager 为 ObjC 可见时，遍历可写堆找 isa==该类 的实例，写 +0x10=1
+//      - 不调用 object_getClass；只用 64 位 mach_vm_region；跳过主镜像段；候选须 16 对齐且 0x10 现值为 0/1
 //   D. UI 兜底：拦截含「验证失败/恢复购买/请检查 App Store」的弹窗
-//
-// 版本：2.0.9 build 253，imagebase 0x100000000。B 段字节不符会自动跳过（安全）。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -23,6 +22,7 @@
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#import <stdint.h>
 
 #define MSVIP_IMAGEBASE 0x100000000ULL
 #define MSVIP_ISVIP_OFF 0x10
@@ -31,10 +31,8 @@
 static NSRegularExpression *gVipRe = nil;
 static NSRegularExpression *gFailRe = nil;
 
-static uintptr_t g_rs[MSVIP_MAXREG], g_re[MSVIP_MAXREG];
-static int g_rn = 0;
-static uintptr_t g_ws[MSVIP_MAXREG], g_we[MSVIP_MAXREG];
-static int g_wn = 0;
+static uintptr_t g_rs[MSVIP_MAXREG], g_re[MSVIP_MAXREG]; static int g_rn = 0;
+static uintptr_t g_ws[MSVIP_MAXREG], g_we[MSVIP_MAXREG]; static int g_wn = 0;
 
 static void vlog(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -71,40 +69,36 @@ static void msvipHexToBytes(NSString *hex, uint8_t *out, size_t n) {
 
 typedef struct { uint64_t va; const char *expect; const char *patched; const char *note; } MSVIPSite;
 static MSVIPSite gSites[] = {
-    { 0x1002faff8ULL, "1f050071", "28008052", "购买页-已开通专业版 (cmp w8,#1 -> mov w8,#1)" },
-    { 0x1002fb0fcULL, "1f040071", "20008052", "购买页-登录态 (cmp w0,#1 -> mov w0,#1)" },
-    { 0x10019fc68ULL, "1f050071", "28008052", "专业模式-switch (cmp w8,#1 -> mov w8,#1)" },
+    { 0x1002faff8ULL, "1f050071", "28008052", "购买页-已开通专业版" },
+    { 0x1002fb0fcULL, "1f040071", "20008052", "购买页-登录态" },
+    { 0x10019fc68ULL, "1f050071", "28008052", "专业模式-switch" },
 };
-
 static BOOL msvipPatchBytes(void *addr, const uint8_t *bytes, size_t len) {
     vm_address_t page = (vm_address_t)addr & ~(vm_page_size - 1);
-    kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, false,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) { vlog(@"vm_protect 失败 @%p kr=%d", addr, kr); return NO; }
+    if (vm_protect(mach_task_self(), page, vm_page_size, false,
+                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return NO;
     memcpy(addr, bytes, len);
     sys_icache_invalidate(addr, len);
     return YES;
 }
-
 static void msvipApplyBranches(void) {
     uint64_t base = (uint64_t)_dyld_get_image_header(0);
-    if (!base) { vlog(@"主镜像基址为空，跳过 B 段"); return; }
+    if (!base) { vlog(@"B: 主镜像基址为空"); return; }
     int ok = 0, already = 0, skip = 0;
-    size_t n = sizeof(gSites) / sizeof(gSites[0]);
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < sizeof(gSites)/sizeof(gSites[0]); i++) {
         uint8_t exp[4], pat[4];
         msvipHexToBytes([NSString stringWithUTF8String:gSites[i].expect], exp, 4);
         msvipHexToBytes([NSString stringWithUTF8String:gSites[i].patched], pat, 4);
         void *target = (void *)(base + (gSites[i].va - MSVIP_IMAGEBASE));
-        if (memcmp(target, pat, 4) == 0) { vlog(@"%s 已是补丁态", gSites[i].note); already++; continue; }
-        if (memcmp(target, exp, 4) != 0) { vlog(@"%s 字节不匹配 @%p（版本不符）", gSites[i].note, target); skip++; continue; }
-        if (msvipPatchBytes(target, pat, 4) && memcmp(target, pat, 4) == 0) { vlog(@"%s 已打补丁", gSites[i].note); ok++; }
-        else { vlog(@"%s 写入未生效", gSites[i].note); skip++; }
+        if (memcmp(target, pat, 4) == 0) { already++; continue; }
+        if (memcmp(target, exp, 4) != 0) { vlog(@"B: %s 字节不匹配（版本不符）", gSites[i].note); skip++; continue; }
+        if (msvipPatchBytes(target, pat, 4) && memcmp(target, pat, 4) == 0) { ok++; }
+        else { vlog(@"B: %s 写入失败", gSites[i].note); skip++; }
     }
     vlog(@"B 段：%d 新打 / %d 已补 / %d 跳过", ok, already, skip);
 }
 
-// ---------------------------------------------------------------- C: 堆扫描强制 isVip
+// ---------------------------------------------------------------- C: 安全堆扫描
 
 static Class msvipTargetClass(void) {
     Class t = objc_getClass("_TtC16MediaStormCamera16PurchasedManager");
@@ -122,70 +116,91 @@ static Class msvipTargetClass(void) {
     return r;
 }
 
-static void msvipCollectRegions(void) {
-    g_rn = 0; g_wn = 0;
-    vm_address_t a = 0;
-    while (1) {
-        vm_size_t sz = 0;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t ob = MACH_PORT_NULL;
-        if (vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
-                         (vm_region_info_t)&info, &cnt, &ob) != KERN_SUCCESS) break;
-        int p = info.protection;
-        if (p & VM_PROT_READ)  { if (g_rn < MSVIP_MAXREG) { g_rs[g_rn] = a; g_re[g_rn] = a + sz; g_rn++; } }
-        if (p & VM_PROT_WRITE) { if (g_wn < MSVIP_MAXREG) { g_ws[g_wn] = a; g_we[g_wn] = a + sz; g_wn++; } }
-        vm_address_t nxt = a + sz;
-        if (nxt <= a) break;
-        a = nxt;
-    }
+static uintptr_t msvipStripP(uintptr_t p) {
+#if defined(__arm64e__)
+    return p & 0x0000000FFFFFFFFFULL;
+#else
+    return p & 0x000000FFFFFFFFFFULL;
+#endif
 }
+
+// iOS SDK 未提供 mach_vm.h；直接声明 64 位 mach_vm_region（libSystem 导出）
+extern kern_return_t mach_vm_region(vm_map_t target_task, uint64_t *address, uint64_t *size,
+                                    vm_region_flavor_t flavor, vm_region_info_t info,
+                                    mach_msg_type_number_t *infoCnt, mach_port_t *object_name);
+
 static int msvipInRanges(uintptr_t p, uintptr_t *rs, uintptr_t *re, int n) {
     for (int i = 0; i < n; i++) if (p >= rs[i] && p + 8 <= re[i]) return 1;
     return 0;
 }
 
-static int msvipForceScan(void) {
-    Class target = msvipTargetClass();
-    if (!target) { vlog(@"C: PurchasedManager 类未就绪"); return -1; }
-    msvipCollectRegions();
-    int seen = 0, forced = 0;
-    uint64_t budget = 512ULL * 1024 * 1024;
-    vm_address_t a = 0;
-    while (budget > 0) {
-        vm_size_t sz = 0;
+static void msvipCollectRegions(void) {
+    g_rn = 0; g_wn = 0;
+    uint64_t a = 0;
+    while (1) {
+        uint64_t sz = 0;
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t ob = MACH_PORT_NULL;
-        if (vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
-                         (vm_region_info_t)&info, &cnt, &ob) != KERN_SUCCESS) break;
+        if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                           (vm_region_info_t)&info, &cnt, &ob) != KERN_SUCCESS) break;
         int p = info.protection;
-        if ((p & VM_PROT_READ) && (p & VM_PROT_WRITE) && !(p & VM_PROT_EXECUTE) && sz > 0 && sz <= 256ULL * 1024 * 1024) {
-            uint8_t *q = (uint8_t *)a, *end = q + sz;
-            for (; q + 8 <= end; q += 8) {
-                uintptr_t v = *(uintptr_t *)q;
-                if (v < 0x100000000ULL || (v & 7)) continue;
-                if (!msvipInRanges(v, g_rs, g_re, g_rn)) continue;
-                if (!msvipInRanges(v + MSVIP_ISVIP_OFF, g_ws, g_we, g_wn)) continue; // 必须可写
-                Class c = object_getClass((__bridge id)(void *)v);
-                if (c == target) {
-                    seen++;
-                    uint8_t *ip = (uint8_t *)v;
-                    if (ip[MSVIP_ISVIP_OFF] != 1) { ip[MSVIP_ISVIP_OFF] = 1; forced++; }
-                }
-            }
-            budget = budget > sz ? budget - sz : 0;
-        }
-        vm_address_t nxt = a + sz;
+        if ((p & VM_PROT_READ)  && g_rn < MSVIP_MAXREG) { g_rs[g_rn] = (uintptr_t)a; g_re[g_rn] = (uintptr_t)(a + sz); g_rn++; }
+        if ((p & VM_PROT_WRITE) && g_wn < MSVIP_MAXREG) { g_ws[g_wn] = (uintptr_t)a; g_we[g_wn] = (uintptr_t)(a + sz); g_wn++; }
+        uint64_t nxt = a + sz;
         if (nxt <= a) break;
         a = nxt;
     }
-    vlog(@"C: 堆扫描 命中 PurchasedManager 实例=%d 本次强制=%d", seen, forced);
+}
+
+static int msvipForceScan(void) {
+    Class target = msvipTargetClass();
+    static int warned = 0;
+    if (!target) { if (!warned) { warned = 1; vlog(@"C: PurchasedManager 非 ObjC 可见/未就绪，跳过强制"); } return -1; }
+    uintptr_t meta  = msvipStripP((uintptr_t)target);
+    uintptr_t imgLo = (uintptr_t)_dyld_get_image_header(0);
+    uintptr_t imgHi = imgLo + 0xD00000ULL;   // 跳过主镜像各段（含 __DATA，避免误命中类引用）
+    msvipCollectRegions();
+    int seen = 0, forced = 0;
+    uint64_t budget = 256ULL * 1024 * 1024;
+    uint64_t a = 0;
+    while (budget > 0) {
+        uint64_t sz = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t ob = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                           (vm_region_info_t)&info, &cnt, &ob) != KERN_SUCCESS) break;
+        int p = info.protection;
+        int inImg = ((uintptr_t)a < imgHi) && ((uintptr_t)(a + sz) > imgLo);
+        if ((p & VM_PROT_READ) && (p & VM_PROT_WRITE) && !(p & VM_PROT_EXECUTE) &&
+            sz > 0 && sz <= 64ULL * 1024 * 1024 && !inImg) {
+            uint8_t *q = (uint8_t *)a, *end = q + sz;
+            for (; q + 8 <= end; q += 8) {
+                uintptr_t v = *(uintptr_t *)q;
+                if (v < 0x100000000ULL || (v & 0xF)) continue;               // 16 对齐
+                if (!msvipInRanges(v, g_rs, g_re, g_rn)) continue;            // v 可读
+                if (!msvipInRanges(v + MSVIP_ISVIP_OFF, g_ws, g_we, g_wn)) continue; // v+0x10 可写
+                uintptr_t isa = *(uintptr_t *)v;
+                if (msvipStripP(isa) != meta) continue;                        // isa == 目标类
+                uint8_t *ip = (uint8_t *)v;
+                uint8_t cur = ip[MSVIP_ISVIP_OFF];
+                if (cur != 0 && cur != 1) continue;                            // _isVip 应为 0/1，否则不是该字段
+                seen++;
+                if (cur != 1) { ip[MSVIP_ISVIP_OFF] = 1; forced++; }
+            }
+            budget = budget > sz ? budget - sz : 0;
+        }
+        uint64_t nxt = a + sz;
+        if (nxt <= a) break;
+        a = nxt;
+    }
+    vlog(@"C: 扫描 命中实例=%d 本次强制=%d", seen, forced);
     return forced;
 }
 
 static void msvipScheduleScans(void) {
-    double delays[] = { 0.0, 0.4, 0.9, 1.5, 2.5, 4.0, 6.0, 9.0, 13.0, 18.0 };
+    double delays[] = { 1.5, 2.5, 4.0, 6.0, 9.0 };
     for (int i = 0; i < (int)(sizeof(delays)/sizeof(delays[0])); i++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ msvipForceScan(); });
@@ -236,8 +251,8 @@ static void msvipHookUDClass(Class cls) {
         IMP orig = method_getImplementation(m);
         void (^blk)(id, id, NSString *) = ^(id self, id value, NSString *key) {
             if ([value isKindOfClass:[NSNumber class]]) {
-                if (msvipIsFailKey(key) && [(NSNumber *)value boolValue]) { vlog(@"setObject %@ true -> NO", key); value = @NO; }
-                else if (msvipIsVipKey(key) && ![(NSNumber *)value boolValue]) { vlog(@"setObject %@ false -> YES", key); value = @YES; }
+                if (msvipIsFailKey(key) && [(NSNumber *)value boolValue]) { value = @NO; }
+                else if (msvipIsVipKey(key) && ![(NSNumber *)value boolValue]) { value = @YES; }
             }
             ((void (*)(id, SEL, id, id))orig)(self, @selector(setObject:forKey:), value, key);
         };
@@ -264,7 +279,6 @@ static BOOL msvipIsFailAlertText(NSString *t, NSString *m) {
     return [t containsString:@"验证失败"] || [m containsString:@"验证失败"]
         || [m containsString:@"恢复购买"] || [m containsString:@"请检查 App Store"] || [m containsString:@"请检查 AppStore"];
 }
-
 %hook UIViewController
 - (void)presentViewController:(UIViewController *)vc animated:(BOOL)animated completion:(void (^)(void))completion {
     if ([vc isKindOfClass:[UIAlertController class]]) {
@@ -293,6 +307,6 @@ static BOOL msvipIsFailAlertText(NSString *t, NSString *m) {
     }
     msvipHookAllUserDefaults();   // A
     msvipApplyBranches();         // B
-    msvipScheduleScans();         // C（多次延时 + 回前台）
-    vlog(@"启动完成；若权益未解锁，看 C 段「命中实例」数量反馈，可据此校准偏移");
+    msvipScheduleScans();         // C
+    vlog(@"启动完成；C 段日志会给出命中实例数与是否 ObjC 可见，可用于定位");
 }
