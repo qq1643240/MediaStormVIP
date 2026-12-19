@@ -1,0 +1,7 @@
+.theos/
+packages/
+obj/
+.DS_Store
+*.deb
+*.dylib
+*.o

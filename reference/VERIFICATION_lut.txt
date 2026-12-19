@@ -1,0 +1,8 @@
+MODIFIED_FILE: artifacts_lut\lutInfo.patched.json
+DIFF_FILE: artifacts_lut\DIFF_lut.txt
+original sha256: 9653c1bcdb2c2678164e46b80c83cc1841c914ee417f38845ee3c27e317e60ef
+patched  sha256: 4453bb033f719a58ca740ee7851210e17512405c5e316c2b5ac63e4d61af4b51
+LUT entries: 33
+original pro=true count: 30
+patched  pro=true count: 0
+verification: parsed JSON successfully, all pro fields now false (Observed)
